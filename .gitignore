@@ -1,2 +1,4 @@
+.vscode/
 data/
-*test*
+tests/
+temp_dumps/

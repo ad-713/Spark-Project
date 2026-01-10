@@ -4,12 +4,14 @@ import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.functions;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.expressions.Window;
+import org.apache.spark.sql.expressions.WindowSpec;
 import java.io.File;
-import java.nio.file.Paths;
-import java.util.Arrays;
-import java.util.Comparator;
 
 public class SparkMain {
+
+    private static final String DIFF_PATH = "bal.db/bal_diff";
+    private static final String LATEST_PATH = "bal_latest";
 
     public static void main(String[] args) {
         if (args.length < 1) {
@@ -22,6 +24,7 @@ public class SparkMain {
 
         SparkSession spark = SparkSession.builder()
                 .appName("Spark BAL Address Project")
+                .config("spark.sql.sources.partitionOverwriteMode", "dynamic")
                 .master("local[*]")
                 .getOrCreate();
 
@@ -29,7 +32,7 @@ public class SparkMain {
             switch (command) {
                 case "dailyIntegration":
                     if (args.length < 3) {
-                        System.err.println("Usage: SparkMain dailyIntegration <csvPath> <date>");
+                        System.err.println("Usage: SparkMain dailyIntegration <date> <csvPath>");
                         System.exit(1);
                     }
                     dailyIntegration(spark, args[1], args[2]);
@@ -38,15 +41,15 @@ public class SparkMain {
                     report(spark);
                     break;
                 case "recompute":
-                    if (args.length < 2) {
-                        System.err.println("Usage: SparkMain recompute <date>");
+                    if (args.length < 3) {
+                        System.err.println("Usage: SparkMain recompute <date> <outputDir>");
                         System.exit(1);
                     }
-                    recompute(spark, args[1]);
+                    recompute(spark, args[1], args[2]);
                     break;
                 case "computeDiff":
                     if (args.length < 3) {
-                        System.err.println("Usage: SparkMain computeDiff <pathA> <pathB>");
+                        System.err.println("Usage: SparkMain computeDiff <path1> <path2>");
                         System.exit(1);
                     }
                     computeDiff(spark, args[1], args[2]);
@@ -60,130 +63,119 @@ public class SparkMain {
         }
     }
 
-    private static void dailyIntegration(SparkSession spark, String csvPath, String date) {
+    private static void dailyIntegration(SparkSession spark, String date, String csvPath) {
         System.out.println("Processing daily integration for date: " + date);
         
-        // Load new data
         Dataset<Row> newData = spark.read()
                 .option("header", "true")
                 .option("delimiter", ";")
                 .schema(AddressSchema.getAddressSchema())
-                .csv(csvPath);
+                .csv(csvPath)
+                .drop("day"); // ensure no collision if exists
 
-        // Load latest data (if exists)
-        String latestPath = "data/latest";
         Dataset<Row> latestData;
-        if (new File(latestPath).exists() && new File(latestPath).list().length > 0) {
-            latestData = spark.read().parquet(latestPath);
+        if (new File(LATEST_PATH).exists()) {
+            latestData = spark.read().parquet(LATEST_PATH);
         } else {
             latestData = spark.createDataFrame(java.util.Collections.emptyList(), AddressSchema.getAddressSchema());
         }
 
-        // Compute Diffs
-        // Added: in newData but not in latestData
+        // Diff calculation
+        // ADDED
         Dataset<Row> added = newData.join(latestData, newData.col("id").equalTo(latestData.col("id")), "left_anti")
-                .withColumn("diff_type", functions.lit("ADD"));
+                .withColumn("diff_status", functions.lit("INS"));
 
-        // Removed: in latestData but not in newData
+        // REMOVED
         Dataset<Row> removed = latestData.join(newData, latestData.col("id").equalTo(newData.col("id")), "left_anti")
-                .withColumn("diff_type", functions.lit("REMOVE"));
+                .withColumn("diff_status", functions.lit("DEL"));
 
-        // Modified: same ID but different content (this is a simplification, ideally check all columns)
-        // For simplicity, we compare the entire row. We use hash or join on all columns except ID.
+        // UPDATED
+        // We join on ID and then check if any other column changed. 
+        // A simple way is to use hash or just compare relevant columns.
+        // For efficiency in this project, we'll compare the whole row except diff_status.
         Dataset<Row> modified = newData.join(latestData, "id")
-                .where(newData.col("nom_voie").notEqual(latestData.col("nom_voie")) // simplified check
+                .where(newData.col("nom_voie").notEqual(latestData.col("nom_voie"))
                         .or(newData.col("numero").notEqual(latestData.col("numero")))
-                        .or(newData.col("code_postal").notEqual(latestData.col("code_postal"))))
+                        .or(newData.col("code_postal").notEqual(latestData.col("code_postal")))
+                        .or(newData.col("nom_commune").notEqual(latestData.col("nom_commune")))
+                        .or(newData.col("lon").notEqual(latestData.col("lon")))
+                        .or(newData.col("lat").notEqual(latestData.col("lat"))))
                 .select(newData.col("*"))
-                .withColumn("diff_type", functions.lit("MODIFIED"));
+                .withColumn("diff_status", functions.lit("UPD"));
 
-        // Combine diffs
-        Dataset<Row> allDiffs = added.unionByName(removed, true).unionByName(modified, true);
+        Dataset<Row> allDiffs = added.unionByName(removed, true).unionByName(modified, true)
+                .withColumn("day", functions.lit(date));
 
-        // Save Diffs
-        String diffPath = "data/diffs/" + date;
-        allDiffs.write().mode("overwrite").parquet(diffPath);
+        // Save Diffs partitioned by day
+        allDiffs.write().mode("append").partitionBy("day").parquet(DIFF_PATH);
 
         // Update Latest
-        newData.write().mode("overwrite").parquet(latestPath);
+        newData.write().mode("overwrite").parquet(LATEST_PATH);
         
-        System.out.println("Daily integration completed.");
+        System.out.println("Integration completed. Saved to " + DIFF_PATH + "/day=" + date);
     }
 
     private static void report(SparkSession spark) {
-        System.out.println("Generating report...");
-        String latestPath = "data/latest";
-        if (!(new File(latestPath).exists())) {
-            System.err.println("No latest data found.");
+        System.out.println("Latest Data Report:");
+        if (!new File(LATEST_PATH).exists()) {
+            System.out.println("No data available.");
             return;
         }
 
-        Dataset<Row> latestData = spark.read().parquet(latestPath);
-        
-        System.out.println("Total addresses: " + latestData.count());
-        
-        System.out.println("Top 10 cities by address count:");
-        latestData.groupBy("nom_commune")
+        Dataset<Row> latest = spark.read().parquet(LATEST_PATH);
+        long total = latest.count();
+        System.out.println("Total addresses: " + total);
+
+        latest.withColumn("dept", functions.substring(functions.col("code_postal"), 0, 2))
+                .groupBy("dept")
                 .count()
                 .orderBy(functions.desc("count"))
-                .show(10);
-                
-        System.out.println("Addresses by type of position:");
-        latestData.groupBy("type_position")
-                .count()
-                .show();
+                .show(20);
     }
 
-    private static void recompute(SparkSession spark, String targetDate) {
-        System.out.println("Recomputing state for date: " + targetDate);
+    private static void recompute(SparkSession spark, String date, String outputDir) {
+        System.out.println("Recomputing dump as-of " + date + " into " + outputDir);
         
-        File diffsDir = new File("data/diffs");
-        if (!diffsDir.exists()) {
-            System.err.println("No diffs history found.");
+        if (!new File(DIFF_PATH).exists()) {
+            System.err.println("No diff data found.");
             return;
         }
 
-        String[] diffDates = diffsDir.list();
-        if (diffDates == null) return;
-        
-        Arrays.sort(diffDates);
+        Dataset<Row> diffs = spark.read().parquet(DIFF_PATH)
+                .filter(functions.col("day").leq(date));
 
-        Dataset<Row> state = spark.createDataFrame(java.util.Collections.emptyList(), AddressSchema.getAddressSchema());
+        // Use window function to get the latest status for each ID
+        WindowSpec window = Window.partitionBy("id").orderBy(functions.col("day").desc());
 
-        for (String date : diffDates) {
-            if (date.compareTo(targetDate) > 0) break;
-            
-            Dataset<Row> diff = spark.read().parquet("data/diffs/" + date);
-            
-            Dataset<Row> added = diff.filter(functions.col("diff_type").equalTo("ADD")).drop("diff_type");
-            Dataset<Row> removed = diff.filter(functions.col("diff_type").equalTo("REMOVE")).drop("diff_type");
-            Dataset<Row> modified = diff.filter(functions.col("diff_type").equalTo("MODIFIED")).drop("diff_type");
+        Dataset<Row> reconstructed = diffs.withColumn("rank", functions.row_number().over(window))
+                .filter(functions.col("rank").equalTo(1))
+                .filter(functions.col("diff_status").notEqual("DEL"))
+                .drop("rank", "diff_status", "day");
 
-            // Apply: State = (State - Removed - Modified_Old) + Added + Modified_New
-            // Since our 'modified' in diff is the NEW version:
-            state = state.join(removed, state.col("id").equalTo(removed.col("id")), "left_anti");
-            state = state.join(modified, state.col("id").equalTo(modified.col("id")), "left_anti");
-            state = state.unionByName(added).unionByName(modified);
-        }
-
-        String outputPath = "data/dumps/" + targetDate;
-        state.write().mode("overwrite").parquet(outputPath);
-        System.out.println("Recomputed state saved to: " + outputPath);
+        reconstructed.write().mode("overwrite").parquet(outputDir);
+        System.out.println("Recompute finished. Count: " + reconstructed.count());
     }
 
-    private static void computeDiff(SparkSession spark, String pathA, String pathB) {
-        System.out.println("Computing diff between " + pathA + " and " + pathB);
+    private static void computeDiff(SparkSession spark, String path1, String path2) {
+        System.out.println("Computing diff between " + path1 + " and " + path2);
         
-        Dataset<Row> dfA = spark.read().option("header", "true").option("delimiter", ";").schema(AddressSchema.getAddressSchema()).csv(pathA);
-        Dataset<Row> dfB = spark.read().option("header", "true").option("delimiter", ";").schema(AddressSchema.getAddressSchema()).csv(pathB);
+        Dataset<Row> df1 = spark.read().parquet(path1);
+        Dataset<Row> df2 = spark.read().parquet(path2);
 
-        Dataset<Row> onlyInA = dfA.except(dfB);
-        Dataset<Row> onlyInB = dfB.except(dfA);
+        long count1 = df1.count();
+        long count2 = df2.count();
 
-        System.out.println("Rows only in A: " + onlyInA.count());
-        onlyInA.show(5);
+        Dataset<Row> onlyIn1 = df1.except(df2);
+        Dataset<Row> onlyIn2 = df2.except(df1);
+
+        System.out.println("Dataset 1 count: " + count1);
+        System.out.println("Dataset 2 count: " + count2);
+        System.out.println("Rows only in 1: " + onlyIn1.count());
+        System.out.println("Rows only in 2: " + onlyIn2.count());
         
-        System.out.println("Rows only in B: " + onlyInB.count());
-        onlyInB.show(5);
+        if (onlyIn1.count() > 0) {
+            System.out.println("Sample rows only in 1:");
+            onlyIn1.show(5);
+        }
     }
 }
